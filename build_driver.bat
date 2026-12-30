@@ -1,6 +1,6 @@
 @echo off
 rem =============================================================================
-rem  ZKShield.sys  build script  (Windows Driver Kit required)
+rem  ZKShield.sys  build script  v4  (Windows Driver Kit required)
 rem
 rem  HOW TO USE
 rem    1. Install "Visual Studio Build Tools 2022" (C++ workload) + "Windows 11 WDK"
@@ -55,8 +55,7 @@ link /nologo /DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry ^
    /OUT:ZKShield.sys ^
    ZKShield.obj ^
    "%KLIB%\km\x64\fltmgr.lib" ^
-   "%KLIB%\km\x64\ntoskrnl.lib" ^
-   "%KLIB%\km\x64\filters.lib"
+   "%KLIB%\km\x64\ntoskrnl.lib"
 if errorlevel 1 (
   echo [!] link failed
   pause
@@ -67,7 +66,7 @@ echo.
 echo [OK] ZKShield.sys built:
 dir /b ZKShield.sys
 echo.
-echo Next: copy ZKShield.sys next to neural_watchdog_v3.ps1 and run the script as Admin.
+echo Next: copy ZKShield.sys next to neural_watchdog_v4.ps1 and run the script as Admin.
 echo       The script installs it as a minifilter and loads it (KDU / testsigning
 echo       fallback is handled automatically when the driver is unsigned).
 endlocal
