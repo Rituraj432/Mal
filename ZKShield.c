@@ -23,7 +23,16 @@
       0x803 protect name      0x804 block name       0x805 protect path
       0x806 hide name         0x807 clear            0x808 kernel read
       0x809 kernel write      0x80A terminate pid    0x80B kill by image
-      0x80C status
+      0x80C status            0x80D protect regkey  0x80E allow pid (exempt)
+      0x80F disallow pid
+
+  v4 fixes
+      - directory-hide post-op: middle-entry NextEntryOffset was written wrong
+        (it copied the removed entry's offset instead of the distance from prev)
+      - added IRP_MJ_SET_INFORMATION pre-op (rename/delete/disable via handle)
+      - added registry protect list + exempt-PID list (watchdog can still write
+        its own log/model while the filter is active)
+      - replaced _wcsicmp with a kernel-safe wide compare
 
   NOTE: this driver is unsigned. Load it with DSE off (KDU / testsigning).
         Build with build_driver.bat (WDK required).
@@ -44,7 +53,7 @@ NTSTATUS NTAPI ZwQuerySystemInformation(ULONG SystemInformationClass,
 #pragma warning(disable:4055)
 #pragma warning(disable:4100)
 
-#define ZK_VERSION           0x0300
+#define ZK_VERSION           0x0400
 
 #define ZK_DEVICE_NAME       L"\\Device\\ZKShield"
 #define ZK_SYMLINK_NAME      L"\\DosDevices\\ZKShield"
@@ -67,6 +76,9 @@ NTSTATUS NTAPI ZwQuerySystemInformation(ULONG SystemInformationClass,
 #define ZK_FN_TERMINATE      0x80A
 #define ZK_FN_KILL_NAME      0x80B
 #define ZK_FN_STATUS         0x80C
+#define ZK_FN_PROTECT_REG    0x80D   /* add a registry path substring to protect */
+#define ZK_FN_ALLOW_PID      0x80E   /* exempt a PID from file/registry blocking */
+#define ZK_FN_DISALLOW_PID   0x80F   /* remove an exemption */
 
 #define ZK_CTL(fn) CTL_CODE(FILE_DEVICE_UNKNOWN, (fn), METHOD_BUFFERED, FILE_ANY_ACCESS)
 
@@ -115,6 +127,10 @@ typedef struct _ZK_STATE {
     WCHAR HNames[ZK_MAX_ITEMS][ZK_NAME_LEN];
     ULONG PathCount;
     WCHAR Paths[ZK_MAX_ITEMS][ZK_PATH_LEN];
+    ULONG RegCount;
+    WCHAR RegPaths[ZK_MAX_ITEMS][ZK_PATH_LEN];
+    ULONG ExemptCount;
+    ULONG ExemptPids[ZK_MAX_ITEMS];
     LARGE_INTEGER RegCookie;
     ULONG Components;
     BOOLEAN Running;
@@ -164,6 +180,18 @@ static BOOLEAN ZkEqualA(const CHAR *a, const CHAR *b)
         i++;
     }
     return (a[i] == 0 && b[i] == 0);
+}
+
+/* kernel-safe case-insensitive wide string equality (no CRT _wcsicmp) */
+static BOOLEAN ZkEqualW(const WCHAR *a, const WCHAR *b)
+{
+    if (!a || !b) return FALSE;
+    while (*a && *b) {
+        if (ZkLowerW(*a) != ZkLowerW(*b)) return FALSE;
+        a++;
+        b++;
+    }
+    return (*a == 0 && *b == 0);
 }
 
 /* match a pattern (no extension) against the 15-char kernel image name */
@@ -266,7 +294,7 @@ static BOOLEAN ZkAddWideName(const WCHAR *text)
     if (!text || !text[0]) return FALSE;
     KeAcquireSpinLock(&gState.Lock, &old);
     for (i = 0; i < gState.HNameCount; i++) {
-        if (_wcsicmp(gState.HNames[i], text) == 0) { ok = TRUE; break; }
+        if (ZkEqualW(gState.HNames[i], text)) { ok = TRUE; break; }
     }
     if (!ok && gState.HNameCount < ZK_MAX_ITEMS) {
         for (k = 0; k + 1 < ZK_NAME_LEN && text[k]; k++) gState.HNames[gState.HNameCount][k] = text[k];
@@ -287,7 +315,7 @@ static BOOLEAN ZkAddWidePath(const WCHAR *text)
     if (!text || !text[0]) return FALSE;
     KeAcquireSpinLock(&gState.Lock, &old);
     for (i = 0; i < gState.PathCount; i++) {
-        if (_wcsicmp(gState.Paths[i], text) == 0) { ok = TRUE; break; }
+        if (ZkEqualW(gState.Paths[i], text)) { ok = TRUE; break; }
     }
     if (!ok && gState.PathCount < ZK_MAX_ITEMS) {
         for (k = 0; k + 1 < ZK_PATH_LEN && text[k]; k++) gState.Paths[gState.PathCount][k] = text[k];
@@ -297,6 +325,100 @@ static BOOLEAN ZkAddWidePath(const WCHAR *text)
     }
     KeReleaseSpinLock(&gState.Lock, old);
     return ok;
+}
+
+static BOOLEAN ZkAddWideRegPath(const WCHAR *text)
+{
+    ULONG i, k;
+    KIRQL old;
+    BOOLEAN ok = FALSE;
+
+    if (!text || !text[0]) return FALSE;
+    KeAcquireSpinLock(&gState.Lock, &old);
+    for (i = 0; i < gState.RegCount; i++) {
+        if (ZkEqualW(gState.RegPaths[i], text)) { ok = TRUE; break; }
+    }
+    if (!ok && gState.RegCount < ZK_MAX_ITEMS) {
+        for (k = 0; k + 1 < ZK_PATH_LEN && text[k]; k++) gState.RegPaths[gState.RegCount][k] = text[k];
+        gState.RegPaths[gState.RegCount][k] = 0;
+        gState.RegCount++;
+        ok = TRUE;
+    }
+    KeReleaseSpinLock(&gState.Lock, old);
+    return ok;
+}
+
+static BOOLEAN ZkAddExemptPid(ULONG pid)
+{
+    ULONG i;
+    KIRQL old;
+    BOOLEAN ok = FALSE;
+
+    if (pid == 0) return FALSE;
+    KeAcquireSpinLock(&gState.Lock, &old);
+    for (i = 0; i < gState.ExemptCount; i++) {
+        if (gState.ExemptPids[i] == pid) { ok = TRUE; break; }
+    }
+    if (!ok && gState.ExemptCount < ZK_MAX_ITEMS) {
+        gState.ExemptPids[gState.ExemptCount++] = pid;
+        ok = TRUE;
+    }
+    KeReleaseSpinLock(&gState.Lock, old);
+    return ok;
+}
+
+static BOOLEAN ZkRemoveExemptPid(ULONG pid)
+{
+    ULONG i;
+    KIRQL old;
+    BOOLEAN ok = FALSE;
+
+    KeAcquireSpinLock(&gState.Lock, &old);
+    for (i = 0; i < gState.ExemptCount; i++) {
+        if (gState.ExemptPids[i] == pid) {
+            gState.ExemptPids[i] = gState.ExemptPids[gState.ExemptCount - 1];
+            gState.ExemptCount--;
+            ok = TRUE;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&gState.Lock, old);
+    return ok;
+}
+
+static BOOLEAN ZkIsExemptPid(ULONG pid)
+{
+    ULONG i;
+    KIRQL old;
+    BOOLEAN hit = FALSE;
+
+    if (pid == 0) return FALSE;
+    KeAcquireSpinLock(&gState.Lock, &old);
+    for (i = 0; i < gState.ExemptCount; i++) {
+        if (gState.ExemptPids[i] == pid) { hit = TRUE; break; }
+    }
+    KeReleaseSpinLock(&gState.Lock, old);
+    return hit;
+}
+
+static BOOLEAN ZkIsCurrentExempt(VOID)
+{
+    return ZkIsExemptPid((ULONG)(ULONG_PTR)PsGetCurrentProcessId());
+}
+
+static BOOLEAN ZkIsProtectedRegPath(const WCHAR *path, ULONG pathChars)
+{
+    ULONG i;
+    KIRQL old;
+    BOOLEAN hit = FALSE;
+
+    if (!path || pathChars == 0) return FALSE;
+    KeAcquireSpinLock(&gState.Lock, &old);
+    for (i = 0; i < gState.RegCount && !hit; i++) {
+        if (ZkContainsW(path, pathChars, gState.RegPaths[i])) hit = TRUE;
+    }
+    KeReleaseSpinLock(&gState.Lock, old);
+    return hit;
 }
 
 static BOOLEAN ZkIsProtectedPid(ULONG pid)
@@ -464,11 +586,12 @@ static NTSTATUS ZkRegistryCallback(PVOID CallbackContext, PVOID Argument1, PVOID
     }
 
     if (!keyObject || !gCmRegistered) return STATUS_SUCCESS;
+    if (ZkIsCurrentExempt()) return STATUS_SUCCESS;
 
     status = CmCallbackGetKeyObjectIDEx(&gState.RegCookie, keyObject, NULL, &keyName, 0);
     if (!NT_SUCCESS(status) || !keyName) return STATUS_SUCCESS;
 
-    if (ZkIsProtectedPath(keyName->Buffer, keyName->Length / sizeof(WCHAR))) {
+    if (ZkIsProtectedRegPath(keyName->Buffer, keyName->Length / sizeof(WCHAR))) {
         status = STATUS_ACCESS_DENIED;
     } else {
         status = STATUS_SUCCESS;
@@ -495,6 +618,7 @@ static FLT_PREOP_CALLBACK_STATUS ZkPreCreate(PFLT_CALLBACK_DATA Data,
     UNREFERENCED_PARAMETER(CompletionContext);
 
     if (Data->RequestorMode == KernelMode) return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    if (ZkIsCurrentExempt()) return FLT_PREOP_SUCCESS_NO_CALLBACK;
 
     status = FltGetFileNameInformation(Data,
                  FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT, &ni);
@@ -502,7 +626,8 @@ static FLT_PREOP_CALLBACK_STATUS ZkPreCreate(PFLT_CALLBACK_DATA Data,
 
     FltParseFileNameInformation(ni);
 
-    if (ZkIsProtectedPath(ni->Name.Buffer, ni->Name.Length / sizeof(WCHAR))) {
+    if (ZkIsProtectedPath(ni->Name.Buffer, ni->Name.Length / sizeof(WCHAR)) &&
+        Data->Iopb->Parameters.Create.SecurityContext != NULL) {
         access = Data->Iopb->Parameters.Create.SecurityContext->DesiredAccess;
         disp = (ULONG)(Data->Iopb->Parameters.Create.Options >> 24) & 0xFF;
 
@@ -632,7 +757,10 @@ static FLT_POSTOP_CALLBACK_STATUS ZkPostDirectory(PFLT_CALLBACK_DATA Data,
 
             if (ZkEntryHidden(cur, cls)) {
                 if (prev != NULL) {
-                    *(PULONG)prev = nextOff;
+                    /* prev must jump over cur to next: offset is relative to prev */
+                    *(PULONG)prev = (next != NULL)
+                        ? (ULONG)((PUCHAR)next - (PUCHAR)prev)
+                        : 0;
                 } else {
                     newFirst = next;
                 }
@@ -664,6 +792,48 @@ static FLT_POSTOP_CALLBACK_STATUS ZkPostDirectory(PFLT_CALLBACK_DATA Data,
     }
 
     return FLT_POSTOP_FINISHED_PROCESSING;
+}
+
+/* deny delete / rename / hardlink on protected paths via SET_INFORMATION */
+static FLT_PREOP_CALLBACK_STATUS ZkPreSetInformation(PFLT_CALLBACK_DATA Data,
+                                                     PCFLT_RELATED_OBJECTS FltObjects,
+                                                     PVOID *CompletionContext)
+{
+    NTSTATUS status;
+    PFLT_FILE_NAME_INFORMATION ni = NULL;
+    BOOLEAN deny = FALSE;
+    ULONG ic;
+
+    UNREFERENCED_PARAMETER(FltObjects);
+    UNREFERENCED_PARAMETER(CompletionContext);
+
+    if (Data->RequestorMode == KernelMode) return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    if (ZkIsCurrentExempt()) return FLT_PREOP_SUCCESS_NO_CALLBACK;
+
+    ic = (ULONG)Data->Iopb->Parameters.SetFileInformation.FileInformationClass;
+    /* 10=FileRenameInformation 11=FileLinkInformation 13=FileDispositionInformation
+       64=FileDispositionInformationEx 65=FileRenameInformationEx */
+    if (!(ic == 10 || ic == 11 || ic == 13 || ic == 64 || ic == 65)) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    status = FltGetFileNameInformation(Data,
+                 FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT, &ni);
+    if (!NT_SUCCESS(status) || ni == NULL) return FLT_PREOP_SUCCESS_NO_CALLBACK;
+
+    FltParseFileNameInformation(ni);
+    if (ZkIsProtectedPath(ni->Name.Buffer, ni->Name.Length / sizeof(WCHAR))) {
+        deny = TRUE;
+    }
+    FltReleaseFileNameInformation(ni);
+
+    if (deny) {
+        Data->IoStatus.Status = STATUS_ACCESS_DENIED;
+        Data->IoStatus.Information = 0;
+        return FLT_PREOP_COMPLETE;
+    }
+
+    return FLT_PREOP_SUCCESS_NO_CALLBACK;
 }
 
 static NTSTATUS ZkInstanceSetup(PCFLT_RELATED_OBJECTS FltObjects,
@@ -702,6 +872,7 @@ static VOID ZkInstanceTeardownComplete(PCFLT_RELATED_OBJECTS FltObjects,
 
 static const FLT_OPERATION_REGISTRATION ZkCallbacks[] = {
     { IRP_MJ_CREATE, 0, ZkPreCreate, NULL },
+    { IRP_MJ_SET_INFORMATION, 0, ZkPreSetInformation, NULL },
     { IRP_MJ_DIRECTORY_CONTROL, 0, NULL, ZkPostDirectory },
     { IRP_MJ_OPERATION_END }
 };
@@ -883,13 +1054,15 @@ static NTSTATUS ZkDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         st->ProtectedPaths = gState.PathCount;
         st->HiddenNames    = gState.HNameCount;
         st->Components     = gState.Components;
-        st->Reserved       = 0;
+        st->Reserved       = gState.RegCount;
         info = sizeof(ZK_STATUS);
         break;
     }
 
     case ZK_CTL(ZK_FN_PROTECT_PID):
-    case ZK_CTL(ZK_FN_UNPROTECT_PID): {
+    case ZK_CTL(ZK_FN_UNPROTECT_PID):
+    case ZK_CTL(ZK_FN_ALLOW_PID):
+    case ZK_CTL(ZK_FN_DISALLOW_PID): {
         ZK_PID_REQUEST *pr;
         if (inLen < sizeof(ULONG) || inBuf == NULL) {
             status = STATUS_INVALID_PARAMETER;
@@ -898,8 +1071,12 @@ static NTSTATUS ZkDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         pr = (ZK_PID_REQUEST *)inBuf;
         if (code == ZK_CTL(ZK_FN_PROTECT_PID)) {
             status = ZkAddPid(pr->Pid) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
-        } else {
+        } else if (code == ZK_CTL(ZK_FN_UNPROTECT_PID)) {
             status = ZkRemovePid(pr->Pid) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+        } else if (code == ZK_CTL(ZK_FN_ALLOW_PID)) {
+            status = ZkAddExemptPid(pr->Pid) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+        } else {
+            status = ZkRemoveExemptPid(pr->Pid) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
         }
         break;
     }
@@ -907,6 +1084,7 @@ static NTSTATUS ZkDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     case ZK_CTL(ZK_FN_PROTECT_NAME):
     case ZK_CTL(ZK_FN_BLOCK_NAME):
     case ZK_CTL(ZK_FN_PROTECT_PATH):
+    case ZK_CTL(ZK_FN_PROTECT_REG):
     case ZK_CTL(ZK_FN_HIDE_NAME): {
         ZK_STRING_REQUEST *sr;
         WCHAR tmp[ZK_PATH_LEN + 1];
@@ -922,6 +1100,8 @@ static NTSTATUS ZkDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
         if (code == ZK_CTL(ZK_FN_PROTECT_PATH)) {
             status = ZkAddWidePath(tmp) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+        } else if (code == ZK_CTL(ZK_FN_PROTECT_REG)) {
+            status = ZkAddWideRegPath(tmp) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
         } else if (code == ZK_CTL(ZK_FN_HIDE_NAME)) {
             status = ZkAddWideName(tmp) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
         } else {
@@ -953,6 +1133,7 @@ static NTSTATUS ZkDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         gState.BNameCount = 0;
         gState.HNameCount = 0;
         gState.PathCount = 0;
+        gState.RegCount = 0;
         KeReleaseSpinLock(&gState.Lock, old);
         break;
     }
@@ -1151,7 +1332,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     opReg[1].PreOperation = ZkObPreOperation;
     opReg[1].PostOperation = NULL;
 
-    RtlInitUnicodeString(&altitude, L"389990");
+    RtlInitUnicodeString(&altitude, L"321000");
     RtlZeroMemory(&obReg, sizeof(obReg));
     obReg.Version = OB_FLT_REGISTRATION_VERSION;
     obReg.OperationRegistrationCount = 2;
